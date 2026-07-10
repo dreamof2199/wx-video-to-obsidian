@@ -7,6 +7,11 @@
 wx_video_download_*/
 *.db
 
+# ---- 服务端运行时产物（本地兜底笔记 / 事故清单，含个人内容）----
+server/notes_backup/
+lost_notes_*.txt
+server/reingest_links.txt
+
 # ---- 钉钉/企业微信域名验证文件 ----
 WW_verify_*.txt
 

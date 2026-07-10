@@ -21,6 +21,22 @@ import wecom
 
 VAULT_FOLDER = os.environ.get("VAULT_FOLDER", "wx_video")
 API_TOKEN = os.environ.get("CLIP_API_TOKEN", "")
+# 本地兜底目录：每条生成的 md 先落这里再写库；写库失败的会留一份 <name>.FAILED.md 供重灌
+BACKUP_DIR = os.environ.get("NOTES_BACKUP_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "notes_backup"))
+
+
+def _backup(name, md, failed=False, url=""):
+    """把生成的 md 落到本地。failed=True 时另存 .FAILED.md 并把来源链接写进文件头，便于重灌。"""
+    try:
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        safe = name.replace("/", "__")
+        with open(os.path.join(BACKUP_DIR, safe + ".md"), "w", encoding="utf-8") as f:
+            f.write(md)
+        if failed:
+            with open(os.path.join(BACKUP_DIR, safe + ".FAILED.md"), "w", encoding="utf-8") as f:
+                f.write(f"<!-- 写库失败，来源: {url} -->\n{md}")
+    except Exception as e:
+        print(f"[clip] 本地备份失败: {e}", flush=True)
 
 app = FastAPI(title="clip-server")
 _q: "queue.Queue[tuple]" = queue.Queue()
@@ -36,20 +52,28 @@ class ClipReq(BaseModel):
 def _worker():
     while True:
         url, folder, wx_user = _q.get()
+        name = None
         try:
             name, md = pipeline.process(url)
             path = f"{folder}/{name}.md"
-            msg = livesync.write_note(path, md)
+            _backup(name, md)                       # 先落本地，无论写库成败都不丢内容
+            msg = livesync.write_note(path, md)      # 写→读回校验→重试，确认落库才返回
             _stats["done"] += 1
             _stats["last"] = f"OK {path}"
-            print(f"[clip] ✓ {path}: {msg.splitlines()[0][:80]}", flush=True)
+            print(f"[clip] ✓ {path}: {msg.splitlines()[0][:80] if msg else ''}", flush=True)
             notify.dingtalk(f"✅ 已生成笔记\n{path}\n{url}")
             wecom.send_text(wx_user, f"✅ 已生成笔记\n{path}")
         except Exception as e:
             _stats["failed"] += 1
             _stats["last"] = f"FAIL {url}: {e}"
             print(f"[clip] ✗ {url}: {e}\n{traceback.format_exc()}", flush=True)
-            notify.dingtalk(f"❌ 处理失败\n{url}\n原因：{e}")
+            # 若已生成 md 但写库没确认，标记为 FAILED 备份，附上链接便于重灌
+            if name:
+                try:
+                    _backup(name, md, failed=True, url=url)
+                except Exception:
+                    pass
+            notify.dingtalk(f"❌ 处理失败（内容已本地兜底）\n{url}\n原因：{e}")
             wecom.send_text(wx_user, f"❌ 处理失败：{e}")
         finally:
             _q.task_done()

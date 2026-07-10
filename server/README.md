@@ -184,3 +184,15 @@ export ECS_REGION=<REGION> ECS_INSTANCE=<INSTANCE_ID>
 - `SAMPLE_FPS` / `MPDECIMATE` = 抽帧帧率/去重灵敏度
 - `DASHSCOPE_MODEL_VL` / `DASHSCOPE_MODEL_TEXT` = 模型（默认 qwen-vl-max / qwen-max）
 - `VAULT_FOLDER` = 默认写入文件夹（默认 wx_video）
+- `NOTES_BACKUP_DIR` = 本地兜底目录（默认 `<代码目录>/notes_backup`）
+
+## 11. 写入可靠性与兜底（防静默丢笔记）
+
+CouchDB 是**远程**的（跨公网），批量写入时链路会间歇性失败。为避免"clip-server 显示成功、实际没落库"的静默丢失：
+
+- **写后读回校验**：`livesync.write_note` 写入后立刻 `read_note` 校验（正文非空且长度≥原文90%），未确认则重试，多轮仍失败才判 `failed`。所以现在 `done` = 真的落库了。
+- **本地兜底**：每条生成的 md 先落 `notes_backup/`（无论成败）；写库失败的另存 `<name>.FAILED.md`（含来源链接）。内容永不丢。
+- **对账补写**：任何一次写库失败后，跑 `python3 tools/resync_backups.py`（`--dry` 先看差异）——扫本地备份，把 CouchDB 里读不回的重新可靠写入。无需重下视频。
+- **批量重灌**：拿到分享链接后，`python3 tools/reingest_links.py links.txt` 逐条重新入队生成。
+
+> 排查"某些笔记没同步到"：先 `resync_backups.py --dry` 看服务端缺哪些；缺的若本地有备份→去掉 `--dry` 补回；本地也没有（如加固前丢的）→只能靠分享链接 `reingest_links.py` 重灌。
