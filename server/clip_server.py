@@ -67,14 +67,17 @@ def _worker():
             _stats["failed"] += 1
             _stats["last"] = f"FAIL {url}: {e}"
             print(f"[clip] ✗ {url}: {e}\n{traceback.format_exc()}", flush=True)
-            # 若已生成 md 但写库没确认，标记为 FAILED 备份，附上链接便于重灌
+            # 已生成 md 才有内容可兜底（写库阶段失败）；解析/下载阶段失败时 name 为 None，无内容
             if name:
                 try:
                     _backup(name, md, failed=True, url=url)
+                    hint = "（内容已本地兜底，可 resync 补回）"
                 except Exception:
-                    pass
-            notify.dingtalk(f"❌ 处理失败（内容已本地兜底）\n{url}\n原因：{e}")
-            wecom.send_text(wx_user, f"❌ 处理失败：{e}")
+                    hint = ""
+            else:
+                hint = "（解析/下载阶段失败，无内容产出——多为 cookie 失效或私密视频）"
+            notify.dingtalk(f"❌ 处理失败{hint}\n{url}\n原因：{e}")
+            wecom.send_text(wx_user, f"❌ 处理失败{hint}：{e}")
         finally:
             _q.task_done()
 
