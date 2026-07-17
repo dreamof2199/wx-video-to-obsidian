@@ -67,17 +67,23 @@ def _worker():
             _stats["failed"] += 1
             _stats["last"] = f"FAIL {url}: {e}"
             print(f"[clip] ✗ {url}: {e}\n{traceback.format_exc()}", flush=True)
-            # 已生成 md 才有内容可兜底（写库阶段失败）；解析/下载阶段失败时 name 为 None，无内容
-            if name:
+            es = str(e)
+            # 分类：cookie 失效 → 给明确更新指引；写库失败 → 已兜底可补回；其余 → 通用
+            if not name and ("401" in es or "Unauthorized" in es
+                             or "wx_export_id" in es or "sphCookie" in es):
+                hint = ("（元宝 cookie 可能已失效" + ("，也可能是私密/已删除视频" if "401" not in es else "") + "）\n"
+                        "更新办法：浏览器登录 yuanbao.tencent.com → F12 Network 复制整段 cookie →\n"
+                        "ECS 上更新 /root/clip-server/sph_cookie.env 后 `systemctl restart clip-server`（见 README §4）")
+            elif name:
                 try:
                     _backup(name, md, failed=True, url=url)
-                    hint = "（内容已本地兜底，可 resync 补回）"
+                    hint = "（内容已本地兜底，可跑 tools/resync_backups.py 补回）"
                 except Exception:
                     hint = ""
             else:
-                hint = "（解析/下载阶段失败，无内容产出——多为 cookie 失效或私密视频）"
-            notify.dingtalk(f"❌ 处理失败{hint}\n{url}\n原因：{e}")
-            wecom.send_text(wx_user, f"❌ 处理失败{hint}：{e}")
+                hint = "（解析/下载阶段失败，无内容产出——多为网络问题，重发即可）"
+            notify.dingtalk(f"❌ 处理失败{hint}\n{url}\n原因：{es}")
+            wecom.send_text(wx_user, f"❌ 处理失败{hint}：{es}")
         finally:
             _q.task_done()
 
