@@ -13,16 +13,15 @@ import tempfile
 import urllib.request
 
 import dashscope
-from dashscope import Generation, MultiModalConversation
-from dashscope.audio.asr import Recognition
+from dashscope import MultiModalConversation
 
 dashscope.api_key = os.environ["DASHSCOPE_API_KEY"]
 
 SPH_API = os.environ["SPH_API"].rstrip("/")
 PARSE_PATH = os.environ.get("PARSE_PATH", "/api/fetch_video_profile")
-VLM_MODEL = os.environ.get("DASHSCOPE_MODEL_VL", "qwen-vl-max")
-ASR_MODEL = os.environ.get("DASHSCOPE_MODEL_ASR", "paraformer-realtime-v2")
-TEXT_MODEL = os.environ.get("DASHSCOPE_MODEL_TEXT", "qwen-max")
+VLM_MODEL = os.environ.get("DASHSCOPE_MODEL_VL", "qwen3.8-flash")
+ASR_MODEL = os.environ.get("DASHSCOPE_MODEL_ASR", "qwen-audio-3.1-asr-flash-filetrans")
+TEXT_MODEL = os.environ.get("DASHSCOPE_MODEL_TEXT", "qwen4-max")
 SAMPLE_FPS = os.environ.get("SAMPLE_FPS", "1")
 MPDECIMATE = os.environ.get("MPDECIMATE", "hi=64*48:lo=64*16:frac=0.02")
 MAX_FRAMES = int(os.environ.get("VISUAL_MAX_FRAMES", "60"))
@@ -36,6 +35,14 @@ VL_PROMPT = ("这是视频中的一帧，通常是幻灯片或信息卡。用中
 
 def log(*a):
     print("[pipeline]", *a, flush=True)
+
+
+_errs = []  # 本条视频处理中 ASR/VL 的失败原因（串行 worker，每条开头清空）；最终失败时带进报错
+
+
+def _err(tag, code, msg):
+    log(tag, "失败", code, msg)
+    _errs.append(f"{tag} {code} {msg}")
 
 
 def resolve_link(url):
@@ -84,16 +91,39 @@ def extract_frames(local, workdir):
 
 
 def asr(wav):
-    rec = Recognition(model=ASR_MODEL, callback=None, format="wav",
-                      sample_rate=16000, language_hints=["zh", "en"])
-    res = rec.call(wav)
-    if res.status_code != 200:
-        log("ASR 失败", res.status_code, res.message)
+    # qwen-audio-*-filetrans 只支持异步文件转写（Recognition 实时接口会报 "url error"）：
+    # 本地 wav → DashScope 临时 OSS(oss://) → Transcription 异步任务 → 拉 transcription_url 取文本
+    from dashscope.audio.asr import Transcription
+    from dashscope.utils.oss_utils import OssUtils
+    try:
+        up = OssUtils.upload(model=ASR_MODEL, file_path=wav, api_key=dashscope.api_key)
+        url = up[0] if isinstance(up, tuple) else up
+        t = Transcription.async_call(model=ASR_MODEL, file_urls=[url],
+                                     headers={"X-DashScope-OssResourceResolve": "enable"})
+        if t.status_code != 200:
+            _err("ASR", t.status_code, t.message)
+            return ""
+        w = Transcription.wait(task=t.output.task_id)
+    except Exception as e:
+        _err("ASR", "EXC", repr(e)[:200])
         return ""
-    sents = res.get_sentence() or []
-    if isinstance(sents, dict):
-        sents = [sents]
-    return "".join(s.get("text", "") for s in sents).strip()
+    o = w.output or {}
+    if o.get("code") == "ASR_RESPONSE_HAVE_NO_WORDS":   # 无人声（纯音乐等）——正常情况，不算错
+        return ""
+    if w.status_code != 200 or o.get("task_status") != "SUCCEEDED":
+        _err("ASR", w.status_code, f"{o.get('code', '')} {o.get('message', '')}")
+        return ""
+    texts = []
+    for it in o.get("results") or []:
+        if it.get("code") == "ASR_RESPONSE_HAVE_NO_WORDS":
+            continue
+        if not it.get("transcription_url"):
+            _err("ASR", it.get("subtask_status", ""), f"{it.get('code', '')} {it.get('message', '')}")
+            continue
+        with urllib.request.urlopen(it["transcription_url"], timeout=60) as r:
+            d = json.loads(r.read())
+        texts += [tr.get("text", "") for tr in d.get("transcripts") or []]
+    return "".join(texts).strip()
 
 
 def _vl_one(frame):
@@ -102,7 +132,7 @@ def _vl_one(frame):
     r = MultiModalConversation.call(model=VLM_MODEL, messages=[{"role": "user", "content": [
         {"image": f"data:image/jpeg;base64,{b64}"}, {"text": VL_PROMPT}]}])
     if r.status_code != 200:
-        log("VL 失败", r.status_code, r.message)
+        _err("VL", r.status_code, r.message)
         return ""
     return r.output.choices[0].message.content[0]["text"].strip()
 
@@ -154,12 +184,14 @@ tags: [视频号, 主题标签2到4个]
 
 【画面提取】
 {visual or '（无）'}"""
-    r = Generation.call(model=TEXT_MODEL, result_format="message",
-                        messages=[{"role": "system", "content": system},
-                                  {"role": "user", "content": prompt}])
+    # qwen4-max 等新模型只挂在多模态端点（Generation.call 会报 400 "url error"），统一走 MultiModalConversation
+    r = MultiModalConversation.call(model=TEXT_MODEL,
+                                    messages=[{"role": "system", "content": [{"text": system}]},
+                                              {"role": "user", "content": [{"text": prompt}]}])
     if r.status_code != 200:
-        raise RuntimeError(f"摘要失败 {r.status_code} {r.message}")
-    return r.output.choices[0].message.content.strip()
+        raise RuntimeError(f"摘要失败 DashScope {r.status_code} {r.message}")
+    c = r.output.choices[0].message.content
+    return ("".join(x.get("text", "") for x in c) if isinstance(c, list) else c).strip()
 
 
 # ---------- markdown 清洗（与本地 clip.sh 等价）----------
@@ -201,6 +233,7 @@ def slugify_title(md):
 def process(url, today=None):
     """完整管道：返回 (vault_path, markdown)。"""
     today = today or datetime.date.today().isoformat()
+    _errs.clear()
     src, desc = resolve_link(url)
     if not src:
         raise RuntimeError("快路径未拿到直链（cookie 失效/私密视频？）")
@@ -222,7 +255,10 @@ def process(url, today=None):
             if frames:
                 visual = visual_extract(frames)
         if not transcript.strip() and not visual.strip():
-            raise RuntimeError("音频和画面都没提取到内容")
+            if _errs:  # 多为 DashScope 欠费/Key 失效/限流，而非视频本身问题
+                uniq = list(dict.fromkeys(_errs))
+                raise RuntimeError(f"DashScope 调用失败（{len(_errs)} 次）：" + "；".join(uniq[:3]))
+            raise RuntimeError(f"音频和画面都没提取到内容（ASR 0 字，关键帧 {len(frames) if VISUAL_MODE != 'audio' else '未抽'}）")
         md = summarize(transcript, visual, url, today)
     md = fix_tags(fix_frontmatter(strip_fences(md)))
     title = slugify_title(md)

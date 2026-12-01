@@ -10,9 +10,9 @@
    clip-server 内部：
    ├ 解析  parse_sph.py   本地直连 yuanbao+channels（不依赖 Cloudflare）
    ├ 下载  curl -4        拿 mp4 到临时目录（绕开 ffmpeg IPv6 问题）
-   ├ 音频  ffmpeg+DashScope Fun-ASR
-   ├ 画面  ffmpeg 抽帧(mpdecimate去重) + DashScope qwen-vl-max（并发，OCR+理解）
-   ├ 摘要  DashScope qwen-max → markdown（清洗/限长/tag修复）
+   ├ 音频  ffmpeg+DashScope qwen-audio-3.1-asr-flash-filetrans（异步文件转写）
+   ├ 画面  ffmpeg 抽帧(mpdecimate去重) + DashScope qwen3.8-flash（并发，OCR+理解）
+   ├ 摘要  DashScope qwen4-max → markdown（清洗/限长/tag修复）
    └ 写入  → obsidian-sync-mcp :8787 ──E2E加密──▶ CouchDB ──▶ Obsidian 各端
    完成/失败 → 钉钉机器人通知（可选）
 ```
@@ -160,10 +160,12 @@ WX_TOKEN=接收消息Token  WX_AESKEY=EncodingAESKey(43位)
 ```bash
 cd ~/.claude/skills/aliyun-ecs-deploy
 export ECS_REGION=<REGION> ECS_INSTANCE=<INSTANCE_ID>
-./scripts/push_files.sh /root/clip-server ~/wx-tech/wx-video-scratch/server/pipeline.py   # 改了哪个传哪个
-./scripts/ecs_run.sh 'cd /root/clip-server; [ -d Users ] && { mv Users/jin/*/*/*/server/*.py .; rm -rf Users; }; systemctl restart clip-server' 30
+cd ~/wx-tech/wx-video-scratch/server          # 必须在 server/ 下传相对路径（push_files 按传入路径原样保留层级解包）
+~/.claude/skills/aliyun-ecs-deploy/scripts/push_files.sh /root/clip-server pipeline.py clip_server.py   # 改了哪个传哪个
+~/.claude/skills/aliyun-ecs-deploy/scripts/ecs_run.sh 'cd /root/clip-server; md5sum pipeline.py clip_server.py; venv/bin/python3 -m py_compile *.py && systemctl restart clip-server' 60
+md5 -q pipeline.py clip_server.py   # 与上面线上 md5 对比，一致才算部署成功
 ```
-（push_files 会带绝对路径，需 mv 回根目录——已知行为。）
+（别传绝对路径：会解包成 `/root/clip-server/Users/...`，不会覆盖线上文件。）
 
 ## 9. 排障速查
 
@@ -171,6 +173,7 @@ export ECS_REGION=<REGION> ECS_INSTANCE=<INSTANCE_ID>
 |---|---|
 | `/queue` failed 增加，last 含「sphCookie 失效」 | 元宝 cookie 过期 → §4 更新 |
 | last 含「视频下载失败」 | CDN 直链过期（解析到下载间隔太久）或网络 → 重发即可；或看 `journalctl` |
+| last 含「DashScope 调用失败 404 Model not exist」 | 模型下线 → 改 clip.env 的 DASHSCOPE_MODEL_* 后重启 |
 | last 含「音频和画面都没提取到内容」 | 视频无音轨且无可识别画面，或 ffmpeg 失败 → 看日志 |
 | 写入无反应、Obsidian 没出现 | `systemctl status obsidian-sync-mcp`；`journalctl -u obsidian-sync-mcp`；确认 CouchDB 可达 |
 | 内存紧张 | `free -h` 看 swap；服务有 MemoryMax 上限不会拖垮生产；必要时降低 `VL_CONCURRENCY`（clip.env，默认6） |
@@ -182,7 +185,7 @@ export ECS_REGION=<REGION> ECS_INSTANCE=<INSTANCE_ID>
 - `VL_CONCURRENCY` = 并发调 qwen-vl 的帧数（默认6；内存紧可调小）
 - `VISUAL_MAX_FRAMES` = 关键帧上限（默认60）
 - `SAMPLE_FPS` / `MPDECIMATE` = 抽帧帧率/去重灵敏度
-- `DASHSCOPE_MODEL_VL` / `DASHSCOPE_MODEL_TEXT` = 模型（默认 qwen-vl-max / qwen-max）
+- `DASHSCOPE_MODEL_VL` / `DASHSCOPE_MODEL_TEXT` = 模型（默认 qwen3.8-flash / qwen4-max；qwen-vl-max 已下线返回 404）
 - `VAULT_FOLDER` = 默认写入文件夹（默认 wx_video）
 - `NOTES_BACKUP_DIR` = 本地兜底目录（默认 `<代码目录>/notes_backup`）
 

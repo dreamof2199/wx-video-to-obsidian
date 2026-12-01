@@ -74,6 +74,9 @@ def _worker():
                 hint = ("（元宝 cookie 可能已失效" + ("，也可能是私密/已删除视频" if "401" not in es else "") + "）\n"
                         "更新办法：浏览器登录 yuanbao.tencent.com → F12 Network 复制整段 cookie →\n"
                         "ECS 上更新 /root/clip-server/sph_cookie.env 后 `systemctl restart clip-server`（见 README §4）")
+            elif not name and "DashScope" in es:
+                hint = ("（视频已下载，但 DashScope 识别调用失败——多为百炼欠费/Key 失效/限流，\n"
+                        "检查 bailian.console.aliyun.com 余额与 clip.env 的 DASHSCOPE_API_KEY 后重发）")
             elif name:
                 try:
                     _backup(name, md, failed=True, url=url)
