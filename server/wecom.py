@@ -8,6 +8,7 @@ import os
 import struct
 import time
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 
 from Crypto.Cipher import AES
@@ -65,18 +66,63 @@ def _get_token():
     return _tok["v"]
 
 
-def send_text(touser, text):
+def _can_send(touser):
     if not configured() or not touser:
-        return
+        return False
     if not os.environ.get("WX_AGENTID") or not os.environ.get("WX_SECRET"):
         print("[wecom] 未配 WX_AGENTID/WX_SECRET，跳过主动发送", flush=True)
+        return False
+    return True
+
+
+def _send(touser, msgtype, payload):
+    body = json.dumps({"touser": touser, "msgtype": msgtype,
+                       "agentid": int(os.environ["WX_AGENTID"]), msgtype: payload},
+                      ensure_ascii=False).encode()
+    url = f"https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token={_get_token()}"
+    with urllib.request.urlopen(urllib.request.Request(
+            url, data=body, headers={"Content-Type": "application/json"}), timeout=10) as r:
+        d = json.loads(r.read())
+    if d.get("errcode", 0) != 0:
+        raise RuntimeError(f"message/send {msgtype} 返回 {d.get('errcode')} {d.get('errmsg')}")
+
+
+def send_text(touser, text):
+    if not _can_send(touser):
         return
     try:
-        body = json.dumps({"touser": touser, "msgtype": "text",
-                           "agentid": int(os.environ["WX_AGENTID"]),
-                           "text": {"content": text}}).encode()
-        url = f"https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token={_get_token()}"
-        urllib.request.urlopen(urllib.request.Request(
-            url, data=body, headers={"Content-Type": "application/json"}), timeout=10)
+        _send(touser, "text", {"content": text})
     except Exception as e:
         print("[wecom] 发送失败:", e, flush=True)
+
+
+def _upload_file(path):
+    # 上传临时素材（3 天有效）→ media_id。multipart 字段名必须是 media
+    boundary = "----clip" + uuid.uuid4().hex
+    fname = os.path.basename(path)
+    with open(path, "rb") as f:
+        data = f.read()
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"media\"; filename=\"{fname}\"; "
+            f"filelength={len(data)}\r\nContent-Type: application/octet-stream\r\n\r\n").encode() \
+        + data + f"\r\n--{boundary}--\r\n".encode()
+    url = f"https://qyapi.weixin.qq.com/cgi-bin/media/upload?access_token={_get_token()}&type=file"
+    req = urllib.request.Request(url, data=body,
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        d = json.loads(r.read())
+    if not d.get("media_id"):
+        raise RuntimeError(f"media/upload 返回 {d.get('errcode')} {d.get('errmsg')}")
+    return d["media_id"]
+
+
+def send_file(touser, path):
+    """把本地文件作为文件消息发给 touser。失败时退回发一条文字提示，返回是否成功。"""
+    if not _can_send(touser):
+        return False
+    try:
+        _send(touser, "file", {"media_id": _upload_file(path)})
+        return True
+    except Exception as e:
+        print("[wecom] 发文件失败:", e, flush=True)
+        send_text(touser, f"⚠️ 文件发送失败：{e}")
+        return False

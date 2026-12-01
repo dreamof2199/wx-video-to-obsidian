@@ -30,13 +30,26 @@ def _backup(name, md, failed=False, url=""):
     try:
         os.makedirs(BACKUP_DIR, exist_ok=True)
         safe = name.replace("/", "__")
-        with open(os.path.join(BACKUP_DIR, safe + ".md"), "w", encoding="utf-8") as f:
+        path = os.path.join(BACKUP_DIR, safe + ".md")
+        with open(path, "w", encoding="utf-8") as f:
             f.write(md)
         if failed:
             with open(os.path.join(BACKUP_DIR, safe + ".FAILED.md"), "w", encoding="utf-8") as f:
                 f.write(f"<!-- 写库失败，来源: {url} -->\n{md}")
+        return path
     except Exception as e:
         print(f"[clip] 本地备份失败: {e}", flush=True)
+        return None
+
+
+def _find_notes(keyword="", limit=3):
+    """在本地备份里按文件名找笔记（不含 .FAILED.md），新的在前。keyword 为空则取最新。"""
+    if not os.path.isdir(BACKUP_DIR):
+        return []
+    kw = keyword.lower()
+    files = [os.path.join(BACKUP_DIR, f) for f in os.listdir(BACKUP_DIR)
+             if f.endswith(".md") and not f.endswith(".FAILED.md") and kw in f.lower()]
+    return sorted(files, key=os.path.getmtime, reverse=True)[:limit]
 
 app = FastAPI(title="clip-server")
 _q: "queue.Queue[tuple]" = queue.Queue()
@@ -56,13 +69,15 @@ def _worker():
         try:
             name, md = pipeline.process(url)
             path = f"{folder}/{name}.md"
-            _backup(name, md)                       # 先落本地，无论写库成败都不丢内容
+            bpath = _backup(name, md)               # 先落本地，无论写库成败都不丢内容
             msg = livesync.write_note(path, md)      # 写→读回校验→重试，确认落库才返回
             _stats["done"] += 1
             _stats["last"] = f"OK {path}"
             print(f"[clip] ✓ {path}: {msg.splitlines()[0][:80] if msg else ''}", flush=True)
             notify.dingtalk(f"✅ 已生成笔记\n{path}\n{url}")
             wecom.send_text(wx_user, f"✅ 已生成笔记\n{path}")
+            if wx_user and bpath:
+                wecom.send_file(wx_user, bpath)     # 企业微信来源：顺手把 md 文件发回给发送人
         except Exception as e:
             _stats["failed"] += 1
             _stats["last"] = f"FAIL {url}: {e}"
@@ -141,6 +156,23 @@ async def ding_callback(request: Request):
     return {}
 
 
+# 企业微信取笔记指令：「最新」→ 最近一条；「找 关键词」→ 按标题搜，最多发 3 个
+WX_CMD_RE = re.compile(r"^\s*(?:(最新)|找\s*(.+?))\s*$")
+
+
+def _wx_send_notes(user, cmd):
+    kw = (cmd.group(2) or "").strip()
+    notes = _find_notes(kw, limit=1 if cmd.group(1) else 3)
+    if not notes:
+        wecom.send_text(user, f"没找到{'含「' + kw + '」的' if kw else ''}笔记")
+        return
+    if kw:
+        wecom.send_text(user, f"找到 {len(notes)} 条（最多发 3 条，最新在前）：\n"
+                        + "\n".join(os.path.basename(n) for n in notes))
+    for n in notes:
+        wecom.send_file(user, n)
+
+
 # 企业微信自建应用回调：URL 验证(GET) + 收消息(POST)
 @app.get("/wx/callback")
 def wx_verify(msg_signature: str = "", timestamp: str = "", nonce: str = "", echostr: str = ""):
@@ -166,7 +198,13 @@ async def wx_callback(request: Request, msg_signature: str = "", timestamp: str 
     text = msg.get("content", "")
     m = LINK_RE.search(text)
     if not m:
-        wecom.send_text(user, "没识别到视频号链接，请把分享链接（https://weixin.qq.com/sph/...）作为文字发给我")
+        cmd = WX_CMD_RE.match(text)
+        if cmd:
+            # 指令取笔记：放后台线程，避免上传文件拖慢回调（企业微信要求 5 秒内响应）
+            threading.Thread(target=_wx_send_notes, args=(user, cmd), daemon=True).start()
+        else:
+            wecom.send_text(user, "没识别到视频号链接，请把分享链接（https://weixin.qq.com/sph/...）作为文字发给我\n"
+                                  "取笔记：发「最新」或「找 关键词」")
         return PlainTextResponse("")
     _q.put((m.group(0), VAULT_FOLDER, user))
     _stats["queued"] += 1

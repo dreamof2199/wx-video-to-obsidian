@@ -143,6 +143,13 @@ vim clip.env osmcp.env sph_cookie.env   # 必填；ding.env / wx.env 按需
 
 在企业微信里给应用发视频号链接 → 自动生成笔记 + 回复。已部署：`POST /wx/callback`（验签/AES解密/收消息）+ 主动回复（`wecom.py`）。
 
+**取回 md 文件**（文件取自本地兜底目录 `notes_backup/`，按文件名匹配）：
+- 发链接 → 笔记生成后除了「✅ 已生成笔记」还会**自动把 .md 作为文件**发回给你。
+- 发 `最新` → 回最近一条笔记的 .md。
+- 发 `找 关键词`（如 `找 RAG`）→ 按标题搜，最多回 3 个文件（新的在前）。
+
+发文件走「上传临时素材 `media/upload?type=file` → `message/send` msgtype=file」；失败时会回一条文字说明原因。
+
 配置在 `/root/clip-server/wx.env`（已配好）：
 ```
 WX_CORPID=企业ID  WX_SECRET=应用Secret  WX_AGENTID=应用AgentId
